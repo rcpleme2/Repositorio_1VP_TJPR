@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Projudi TJPR - Exportar conclusos (2º grau)
 // @namespace    projudi-conclusos
-// @version      7.2
+// @version      7.3
 // @description  Acumula conclusões de várias competências e gera um relatório com dashboard, tabelas e histórico. Somente consulta.
 // @match        https://projudi2.tjpr.jus.br/projudi/*
 // @grant        none
@@ -188,11 +188,13 @@
     try {
       const lidas = [];   // resultado de cada página, na posição do seu número
       let total = 0, paginas = 1, feitas = 0;
+      const colhidas = new Map();   // todo registro com identificador já recebido, em qualquer leitura
       const ler = async pagina => {
         const t0 = performance.now();
         const r = lerPagina(await buscarPagina(pagina));
         if (!lidas[pagina]) feitas++;
         lidas[pagina] = r;
+        r.linhas.forEach(l => { if (l.id) colhidas.set(l.id, l); });
         log('página ' + pagina + ': ' + r.linhas.length + ' linhas (' + Math.round(performance.now() - t0) + ' ms)');
         const falta = paginas > 1 && feitas > SIMULTANEAS
           ? Math.ceil((performance.now() - inicio) / feitas * (paginas - feitas) / 60000) : 0;
@@ -204,41 +206,68 @@
       total = (await ler(1)).total;
       paginas = Math.min(MAX_PAGINAS, Math.max(1, Math.ceil(total / POR_PAGINA)));
 
-      let proxima = 2;
+      // Várias páginas ao mesmo tempo. Para quando houver muitas falhas ou quando "chega" responder que sim.
       const refazer = new Set();
-      const trabalhar = async () => {
-        while (proxima <= paginas && refazer.size <= SIMULTANEAS) {
-          const pagina = proxima++;
-          try { await ler(pagina); } catch (e) { refazer.add(pagina); log('falha na página ' + pagina + ': ' + e.message); }
-          if (document.visibilityState === 'visible') await new Promise(ok => setTimeout(ok, PAUSA_MS));
-        }
+      const emParalelo = async (primeira, chega) => {
+        let proxima = primeira;
+        const trabalhar = async () => {
+          while (proxima <= paginas && refazer.size <= SIMULTANEAS && !chega()) {
+            const pagina = proxima++;
+            try { await ler(pagina); } catch (e) { refazer.add(pagina); log('falha na página ' + pagina + ': ' + e.message); }
+            if (document.visibilityState === 'visible') await new Promise(ok => setTimeout(ok, PAUSA_MS));
+          }
+        };
+        const turmas = [];
+        for (let i = 0; i < SIMULTANEAS; i++) turmas.push(trabalhar());
+        await Promise.all(turmas);
+        return proxima;
       };
-      const turmas = [];
-      for (let i = 0; i < SIMULTANEAS; i++) turmas.push(trabalhar());
-      await Promise.all(turmas);
-      // Muitas falhas indicam sessão expirada: a primeira repetição abaixo mostra o erro.
-      for (let p = proxima; p <= paginas; p++) refazer.add(p);
+      // Muitas falhas indicam sessão expirada: a primeira releitura abaixo mostra o erro.
+      for (let p = await emParalelo(2, () => false); p <= paginas; p++) refazer.add(p);
 
-      // Confere o que veio em paralelo: página incompleta ou repetida é lida de novo, sozinha.
-      const chaveDe = (l, pagina, i) => l.id || Object.values(l).join('|') + '|' + pagina + '|' + i;
-      const vistas = new Set();
+      // Pedidas em paralelo, o servidor pode entregar a uma página o conteúdo de outra. Quando um registro
+      // aparece em duas páginas, não se sabe qual delas veio errada: as duas são lidas de novo, uma por vez.
+      const dono = new Map();
       for (let p = 1; p <= paginas; p++) {
         const r = lidas[p];
         if (!r) continue;
-        const assinatura = r.linhas.map(l => l.id).join(',');
-        if (r.linhas.length !== Math.min(POR_PAGINA, total - (p - 1) * POR_PAGINA) || (r.linhas.length && vistas.has(assinatura))) refazer.add(p);
-        vistas.add(assinatura);
+        if (r.linhas.length !== Math.min(POR_PAGINA, total - (p - 1) * POR_PAGINA)) refazer.add(p);
+        r.linhas.forEach(l => {
+          if (!l.id) return;
+          if (dono.has(l.id) && dono.get(l.id) !== p) { refazer.add(p); refazer.add(dono.get(l.id)); }
+          else dono.set(l.id, p);
+        });
       }
       for (const p of refazer) {
         log('relendo a página ' + p);
         await ler(p);
       }
 
-      const todas = new Map();
-      for (let p = 1; p <= paginas; p++) {
-        // O identificador da conclusão evita juntar linhas diferentes que tenham o mesmo conteúdo.
-        if (lidas[p]) lidas[p].linhas.forEach((l, i) => todas.set(chaveDe(l, p, i), l));
+      // Registros sem identificador (sigilosos) são contados pela posição na página.
+      const semId = new Map();
+      const guardarSemId = () => {
+        for (let p = 1; p <= paginas; p++) {
+          if (lidas[p]) lidas[p].linhas.forEach((l, i) => { if (!l.id) semId.set(Object.values(l).join('|') + '|' + p + '|' + i, l); });
+        }
+      };
+      guardarSemId();
+      // Se ainda faltar algo, percorre a lista outra vez, somando o que aparecer de novo.
+      const completa = () => colhidas.size + semId.size >= total;
+      if (!completa()) {
+        log('faltam ' + (total - colhidas.size - semId.size) + ' registros: segunda passagem');
+        refazer.clear();
+        feitas = 0;
+        lidas.length = 0;
+        botao.textContent = 'Faltaram registros: conferindo a lista outra vez...';
+        await emParalelo(1, completa);
+        for (const p of refazer) await ler(p);
+        // só acrescenta sigilosos ainda desconhecidos, para não contá-los duas vezes
+        const conhecidos = new Set([...semId.values()].map(l => Object.values(l).join('|')));
+        lidas.forEach((r, p) => r && r.linhas.forEach((l, i) => {
+          if (!l.id && !conhecidos.has(Object.values(l).join('|'))) semId.set(Object.values(l).join('|') + '|' + p + '|' + i, l);
+        }));
       }
+      const todas = new Map([...colhidas, ...semId]);
       if (todas.size !== total && !auto && !confirm('Atenção: o sistema informa ' + total + ' registros, mas foram lidos ' +
         todas.size + '. A lista pode ter mudado durante a leitura. Guardar assim mesmo?')) return;
 
@@ -1982,5 +2011,5 @@
   }
   atualizarPainel();
   document.body.appendChild(painel);
-  log('script 7.2 ativo nesta tela');
+  log('script 7.3 ativo nesta tela');
 })();
