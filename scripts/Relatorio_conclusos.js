@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Projudi TJPR - Exportar conclusos (2º grau)
 // @namespace    projudi-conclusos
-// @version      7.3
+// @version      8.1
 // @description  Acumula conclusões de várias competências e gera um relatório com dashboard, tabelas e histórico. Somente consulta.
 // @match        https://projudi2.tjpr.jus.br/projudi/*
 // @grant        none
@@ -14,9 +14,15 @@
   const form = campoPagina && campoPagina.form;
   // O script atua em três lugares: na janela principal (que conduz a extração automática),
   // na tela inicial dos órgãos julgadores e na lista de conclusos.
-  const ehTopo = window === window.top;
+  // Janela mais alta que ainda é do Projudi (o Projudi pode estar dentro de outra página, de outra origem).
+  const raizProjudi = () => {
+    let w = window;
+    try { while (w.parent !== w && w.parent.document) w = w.parent; } catch (e) { /* acima é outra origem */ }
+    return w;
+  };
+  const ehTopo = raizProjudi() === window;
   const telaInicial = [...document.querySelectorAll('th')].some(th => /ÓRGÃOS JULGADORES/i.test(th.textContent));
-  if (!ehTopo && ((!form && !telaInicial) || document.getElementById('painelConclusos'))) return;
+  if (document.getElementById('painelConclusos')) return;
 
   // Atenção: o Projudi usa a biblioteca Prototype 1.5, que altera Array.from, JSON.stringify
   // de listas e outras funções nativas. Evite Array.from e reduce fora das abas de relatório.
@@ -176,11 +182,39 @@
     return m ? m[1] : (prompt('Dê um nome para esta competência:') || '').trim();
   }
 
+  // Em quadros de outra origem o Chrome bloqueia alert/confirm (e responde "cancelar"). Por isso as
+  // perguntas e avisos são desenhados na própria página.
+  function caixa(texto, opcoes) {
+    return new Promise(ok => {
+      const fundo = document.createElement('div');
+      fundo.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(10,20,40,.5);display:flex;align-items:center;justify-content:center;';
+      const c = document.createElement('div');
+      c.style.cssText = 'background:#fff;color:#14161a;max-width:480px;border-top:6px solid #173f7a;border-radius:8px;padding:20px 24px;font:14px/1.45 sans-serif;white-space:pre-line;';
+      c.textContent = texto;
+      const linha = document.createElement('div');
+      linha.style.cssText = 'margin-top:16px;display:flex;gap:10px;justify-content:flex-end;';
+      opcoes.forEach(([rotulo, valor, principal]) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = rotulo;
+        b.style.cssText = 'padding:8px 16px;border-radius:6px;border:1px solid #173f7a;cursor:pointer;font:bold 13px sans-serif;' +
+          (principal ? 'background:#173f7a;color:#fff;' : 'background:#fff;');
+        b.addEventListener('click', () => { fundo.remove(); ok(valor); });
+        linha.appendChild(b);
+      });
+      c.appendChild(linha);
+      fundo.appendChild(c);
+      document.body.appendChild(fundo);
+    });
+  }
+  const perguntar = texto => caixa(texto, [['Cancelar', false], ['Continuar', true, true]]);
+  const avisar = texto => caixa(texto, [['OK', true, true]]);
+
   // "auto" é usado pela extração de todas as competências: sem perguntas e sem recarregar a tela.
   async function acumular(botao, auto) {
     const nome = auto ? auto.nome : competencia();
     if (!nome) return;
-    if (!auto && lerAcumulado()[nome] && !confirm('Já há dados de:\n' + nome + '\n\nSubstituir pelos atuais?')) return;
+    if (!auto && lerAcumulado()[nome] && !(await perguntar('Já há dados de:\n' + nome + '\n\nSubstituir pelos atuais?'))) return;
 
     botao.disabled = true;
     const inicio = performance.now();
@@ -268,8 +302,8 @@
         }));
       }
       const todas = new Map([...colhidas, ...semId]);
-      if (todas.size !== total && !auto && !confirm('Atenção: o sistema informa ' + total + ' registros, mas foram lidos ' +
-        todas.size + '. A lista pode ter mudado durante a leitura. Guardar assim mesmo?')) return;
+      if (todas.size !== total && !auto && !(await perguntar('Atenção: o sistema informa ' + total + ' registros, mas foram lidos ' +
+        todas.size + '. A lista pode ter mudado durante a leitura. Guardar assim mesmo?'))) return;
 
       const agora = new Date();
       guardar(nome, {
@@ -278,7 +312,7 @@
       });
       log('dados guardados', { registros: todas.size, total, segundos: +((performance.now() - inicio) / 1000).toFixed(1) });
       if (auto) return { nome, lidos: todas.size, total };
-      alert('Guardados ' + todas.size + ' de ' + total + ' registros de:\n' + nome);
+      if (!auto) await avisar('Guardados ' + todas.size + ' de ' + total + ' registros de:\n' + nome);
 
       log('voltando a tela para a página 1');
       campoPagina.value = '1';
@@ -286,7 +320,7 @@
     } catch (erro) {
       console.error('[Conclusos] falha na leitura:', erro);
       if (auto) throw erro;
-      alert('Não foi possível ler a lista. ' + erro.message);
+      await avisar('Não foi possível ler a lista. ' + erro.message);
     } finally {
       botao.disabled = false;
       if (!auto) atualizarPainel();
@@ -1729,102 +1763,77 @@
     const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
     const aba = window.open(url, '_blank');
     log(aba ? 'relatório aberto' : 'nova aba bloqueada pelo navegador');
-    if (!aba) alert('O Chrome bloqueou a nova aba. Libere pop-ups para o Projudi.');
+    if (!aba) avisar('O Chrome bloqueou a nova aba. Libere pop-ups para o Projudi.');
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
   // ================= EXTRAÇÃO AUTOMÁTICA DE TODAS AS COMPETÊNCIAS =================
-  // Roda na janela principal, que não é recarregada, e navega clicando nos mesmos links que você clicaria.
+  // Cada clique do Projudi recarrega a página (e este script junto). Por isso o andamento fica guardado no
+  // navegador e, a cada tela nova, o script retoma de onde parou, clicando nos mesmos links que você clicaria.
+  const CHAVE_PLANO = 'conclusosPlano';
+  const CHAVE_DURACAO = 'conclusosDuracaoSegundos';   // duração da última extração completa
   const ASSESSORADO = /1º\s*Vice[\s-]*Presidente/i;
-  let emAndamento = false, cancelar = false;
-
   const limpo = t => String(t).replace(/\s+/g, ' ').trim();
-  const quadroPrincipal = () => window.frames['mainFrame'];
-  const quadros = () => {   // o quadro interno vem primeiro, quando existe
-    const lista = [];
-    try { const u = quadroPrincipal().frames['userMainFrame']; if (u) lista.push(u); } catch (e) { /* carregando */ }
-    lista.push(quadroPrincipal());
-    return lista;
-  };
-  const cabecalhoDe = (doc, titulo) => [...doc.querySelectorAll('th')].find(th => titulo.test(th.textContent));
-  // Cartões de uma tela de escolha, sem os atalhos de sessão digital e "Limpar".
-  const cartoes = (doc, titulo) => [...cabecalhoDe(doc, titulo).closest('table').querySelectorAll('td a')]
-    .map(a => ({ a, nome: limpo(a.textContent).replace(/\s*\(\s*[\d.]*\s*\).*$/, '') }))   // o número chega depois: "()" 
-    .filter(c => c.nome && !/^(limpar|sess[ãa]o digital|recursos com)/i.test(c.nome));
+  const mmss = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 
+  const lerPlano = () => { try { return JSON.parse(sessionStorage.getItem(CHAVE_PLANO)); } catch (e) { return null; } };
+  const gravarPlano = p => { p.ultimo = Date.now(); sessionStorage.setItem(CHAVE_PLANO, paraJson(p)); };
+  const alterarPlano = f => { const p = lerPlano(); if (p) { f(p); gravarPlano(p); } return p; };
+
+  // Documentos que este script consegue ler: o próprio e, se houver, os da janela condutora e seus quadros.
+  function documentos() {
+    const lista = [document];
+    try {
+      const raiz = raizProjudi();
+      const add = w => { try { if (w.document && !lista.includes(w.document)) lista.push(w.document); } catch (e) { /* outra origem */ } };
+      add(raiz);
+      for (let i = 0; i < raiz.frames.length; i++) {
+        add(raiz.frames[i]);
+        try { for (let j = 0; j < raiz.frames[i].frames.length; j++) add(raiz.frames[i].frames[j]); } catch (e) { /* ignora */ }
+      }
+    } catch (e) { /* só o próprio documento */ }
+    return lista;
+  }
+  const cabecalhoDe = (doc, titulo) => [...doc.querySelectorAll('th')].find(th => titulo.test(th.textContent));
   const TELA_ORGAOS = /ÓRGÃOS JULGADORES/i, TELA_ASSESSORIAS = /Assessorias d/i, TELA_MAGISTRADOS = /Magistrados assessorados/i;
-  const procurar = teste => {
-    for (const w of quadros()) {
-      try {
-        const d = w.document;
-        if (d.readyState === 'complete' && !d.documentElement.dataset.conclusosVisto && teste(d, w)) return { w, d };
-      } catch (e) { /* quadro em troca de página */ }
+  // Cartões de uma tela de escolha, sem os atalhos de sessão digital e "Limpar". O número chega depois do nome.
+  const cartoes = (doc, titulo) => [...cabecalhoDe(doc, titulo).closest('table').querySelectorAll('td a')]
+    .map(a => ({ a, nome: limpo(a.textContent).replace(/\s*\(\s*[\d.]*\s*\).*$/, '') }))
+    .filter(c => c.nome && !/^(limpar|sess[ãa]o digital|recursos com)/i.test(c.nome));
+  const acharLink = rotulo => {
+    for (const d of documentos()) {
+      const a = [...d.querySelectorAll('a')].find(x => rotulo.test(limpo(x.textContent)));
+      if (a) return a;
     }
     return null;
   };
-  const ehOrgaos = d => !!cabecalhoDe(d, TELA_ORGAOS);
-  const ehAssessorias = d => !!cabecalhoDe(d, TELA_ASSESSORIAS);
-  const ehMagistrados = d => !!cabecalhoDe(d, TELA_MAGISTRADOS);
-  const linkMenu = rotulo => [...quadroPrincipal().document.querySelectorAll('a')].find(a => rotulo.test(limpo(a.textContent)));
-  const ehMesa = d => !!d.querySelector('img[data-id="4"]') && !!linkMenu(/^Para analisar$/i);
+  const iconeMesa = doc => { const i = doc.querySelector('img[data-id="4"]'); return i && i.closest('a'); };
 
-  async function esperar(teste, oQue) {
-    const limite = Date.now() + 120000;
-    while (Date.now() < limite) {
-      if (cancelar) throw new Error('Extração cancelada.');
-      const achado = procurar(teste);
-      if (achado) return achado;
-      await new Promise(ok => setTimeout(ok, 400));
-    }
-    throw new Error('A tela esperada não apareceu (' + oQue + ').');
-  }
-  async function clicar(elemento, teste, oQue) {
-    if (!elemento) throw new Error('Não encontrei o botão ou link para: ' + oQue + '.');
-    // Marca as páginas atuais para não confundi-las com a próxima.
-    for (const w of quadros()) { try { w.document.documentElement.dataset.conclusosVisto = '1'; } catch (e) { /* ignora */ } }
-    log('automático: ' + oQue);
-    elemento.click();
-    return esperar(teste, oQue);
-  }
-  const naTela = teste => procurar(teste);
-
-  async function voltarAoInicio() {
-    if (naTela(ehOrgaos)) return;
-    if (!naTela(ehMagistrados)) {
-      const comIcone = d => !!d.querySelector('img[data-id="4"]');
-      let tela = naTela(comIcone);
-      // Na lista de conclusos o ícone não aparece: passa antes pelo "Início" do menu.
-      if (!tela) tela = await clicar(linkMenu(/^Início$/i), comIcone, 'Início');
-      await clicar(tela.d.querySelector('img[data-id="4"]').closest('a'), d => ehMagistrados(d) || ehOrgaos(d),
-        'retornar à seleção de assessorados');
-    }
-    const magistrados = naTela(ehMagistrados);
-    if (magistrados) {
-      const escolha = cartoes(magistrados.d, TELA_MAGISTRADOS).find(c => ASSESSORADO.test(c.nome));
-      await clicar(escolha && escolha.a, ehOrgaos, 'assessorado 1º Vice Presidente');
-    }
+  // Em que tela ESTE documento está.
+  function telaAtual() {
+    if (document.readyState !== 'complete') return null;
+    if (cabecalhoDe(document, TELA_ORGAOS)) return 'orgaos';
+    if (cabecalhoDe(document, TELA_ASSESSORIAS)) return 'assessorias';
+    if (cabecalhoDe(document, TELA_MAGISTRADOS)) return 'magistrados';
+    if (form && /Conclusões para Analisar/i.test(document.body.textContent)) return 'lista';
+    if (iconeMesa(document)) return 'mesa';
+    return null;
   }
 
-  const CHAVE_DURACAO = 'conclusosDuracaoSegundos';   // duração da última extração completa
-  const andamento = { texto: '', feitas: [], inicio: 0, fim: 0, previsto: 0, titulo: '', relogio: null };
-  const mmss = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
-
-  // A janela principal é um conjunto de quadros e não desenha nada por cima deles. Por isso o aviso fica
-  // dentro do quadro principal e é redesenhado sempre que o Projudi troca de página.
+  // ---- aviso no meio da página ----
   function desenharAndamento() {
-    let doc;
-    try { doc = quadroPrincipal().document; } catch (e) { return; }
-    if (!doc.body) return;
-    let fundo = doc.getElementById('conclusosAviso');
+    const plano = lerPlano();
+    if (!plano || !document.body || document.readyState === 'loading') return;
+    let fundo = document.getElementById('conclusosAviso');
     if (!fundo) {
       const criar = (tag, estilo, pai) => {
-        const e = doc.createElement(tag);
+        const e = document.createElement(tag);
         e.style.cssText = estilo;
         pai.appendChild(e);
         return e;
       };
       fundo = criar('div', 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;background:rgba(10,20,40,.55);' +
-        'display:flex;align-items:center;justify-content:center;', doc.body);
+        'display:flex;align-items:center;justify-content:center;', document.body);
       fundo.id = 'conclusosAviso';
       const caixa = criar('div', 'background:#fff;color:#14161a;width:560px;max-width:92%;max-height:90%;overflow:auto;' +
         'border-top:8px solid #173f7a;border-radius:10px;padding:22px 28px;box-shadow:0 16px 48px rgba(0,0,0,.35);' +
@@ -1843,126 +1852,156 @@
     }
     const [titulo, alerta, tempo, previsao, texto, feitas, botoes] = fundo.firstChild.children;
     const [relatorio, fechar] = botoes.children;
-    const decorrido = ((andamento.fim || Date.now()) - andamento.inicio) / 1000;
+    const rodando = plano.ativo;
+    const decorrido = ((plano.fim || Date.now()) - plano.inicio) / 1000;
     const escrever = (e, t) => { if (e.textContent !== t) e.textContent = t; };
-    escrever(titulo, andamento.titulo);
+    escrever(titulo, rodando ? 'Extraindo os conclusos' : plano.erro ? 'Extração interrompida'
+      : plano.feitas.some(f => f.includes('INCOMPLETO')) ? 'Extração concluída com falta de registros' : 'Extração concluída');
     escrever(alerta, 'Durante a execução do script não mexa na página. Pode fazer outras atividades em outras abas ou ' +
       'fora do navegador.');
-    alerta.style.display = emAndamento ? '' : 'none';
+    alerta.style.display = rodando ? '' : 'none';
     escrever(tempo, mmss(decorrido));
-    escrever(previsao, !emAndamento ? 'tempo total de execução'
-      : !andamento.previsto ? 'em execução. O tempo previsto aparece a partir da segunda extração completa.'
-        : decorrido <= andamento.previsto
-          ? 'em execução, de cerca de ' + mmss(andamento.previsto) + ' previstos (faltam ~' + mmss(andamento.previsto - decorrido) + ')'
-          : 'em execução. Já passou do previsto (' + mmss(andamento.previsto) + ', pela última extração).');
-    escrever(texto, andamento.texto);
-    escrever(feitas, andamento.feitas.length ? 'Já lidas:\n' + andamento.feitas.join('\n') : '');
-    relatorio.style.display = emAndamento ? 'none' : '';
+    escrever(previsao, !rodando ? 'tempo total de execução'
+      : !plano.previsto ? 'em execução. O tempo previsto aparece a partir da segunda extração completa.'
+        : decorrido <= plano.previsto
+          ? 'em execução, de cerca de ' + mmss(plano.previsto) + ' previstos (faltam ~' + mmss(plano.previsto - decorrido) + ')'
+          : 'em execução. Já passou do previsto (' + mmss(plano.previsto) + ', pela última extração).');
+    escrever(texto, plano.erro || plano.texto || '');
+    escrever(feitas, plano.feitas.length ? 'Já lidas:\n' + plano.feitas.join('\n') : '');
+    relatorio.style.display = rodando ? 'none' : '';
     escrever(relatorio, 'Abrir relatório');
     relatorio.style.background = '#173f7a';
     relatorio.style.color = '#fff';
-    relatorio.onclick = () => {
-      const b = [...doc.querySelectorAll('#painelConclusos button')].find(x => x.textContent === 'Relatório');
-      if (b) b.click(); else alert('Use o botão "Relatório" na tela inicial.');
-    };
-    escrever(fechar, emAndamento ? 'Cancelar' : 'Fechar');
+    relatorio.onclick = () => abrirRelatorio();
+    escrever(fechar, rodando ? 'Cancelar' : 'Fechar');
     fechar.onclick = () => {
-      if (emAndamento) { cancelar = true; return; }
-      clearInterval(andamento.relogio);
+      if (rodando) { alterarPlano(p => { p.ativo = false; p.erro = 'Extração cancelada.'; p.fim = Date.now(); }); return; }
+      sessionStorage.removeItem(CHAVE_PLANO);
       fundo.remove();
-      document.title = andamento.tituloAba;
+      document.title = document.title.replace(/^Extração [^|]*\| /, '');
     };
+    const rotuloAba = rodando ? '' : 'Extração ' + (plano.erro ? 'interrompida' : 'concluída') + ' | ';
+    if (!rodando && !document.title.startsWith('Extração ')) document.title = rotuloAba + document.title;
   }
 
-  function aviso(texto) {
-    andamento.texto = texto;
-    desenharAndamento();
-  }
+  const parar = erro => alterarPlano(p => { p.ativo = false; p.fim = Date.now(); if (erro) p.erro = erro; });
 
-  async function extrairAtual(orgao, assessoria, feitas) {
-    const rotulo = assessoria ? orgao + ' / ' + assessoria : orgao;
-    aviso('Abrindo conclusões: ' + rotulo);
-    const lista = await clicar(linkMenu(/^Para analisar$/i), (d, w) =>
-      /Conclusões para Analisar/i.test(d.body.textContent) &&
-      (typeof w.__conclusosLer === 'function' || /Nenhum registro/i.test(d.body.textContent)), 'Conclusões / Para analisar');
-    const cab = (lista.d.body.innerText.replace(/\s+/g, ' ').match(/Atribuição:\s*(.+?)\s*Data:/) || [])[1];
-    // Garante que a competência aberta é a que foi escolhida.
-    const igual = t => limpo(t).toLowerCase();
-    if (cab && ![orgao, assessoria].every(n => !n || igual(cab).includes(igual(n)))) {
-      throw new Error('A competência aberta não é a esperada (' + rotulo + ').');
-    }
-    const nome = cab || rotulo;
-    let r;
-    if (typeof lista.w.__conclusosLer === 'function') {
-      r = await lista.w.__conclusosLer(nome, texto => {
-        if (cancelar) throw new Error('Extração cancelada.');
-        aviso(rotulo + ': ' + texto);
-      });
-    } else {
-      const agora = new Date();
-      guardar(nome, { v: 4, quando: agora.toLocaleString('pt-BR'), momento: agora.toLocaleString('sv-SE'), total: 0, linhas: [] });
-      r = { nome, lidos: 0, total: 0 };
-    }
-    feitas.push(rotulo + ': ' + r.lidos + ' de ' + r.total + (r.lidos === r.total ? '' : ' (INCOMPLETO)'));
-  }
-
-  async function extrairTudo() {
-    if (emAndamento) return;
-    emAndamento = true;
-    cancelar = false;
-    const feitas = [];
-    clearInterval(andamento.relogio);
-    let anterior = 0;
-    try { anterior = Number(localStorage.getItem(CHAVE_DURACAO)) || 0; } catch (e) { /* sem previsão */ }
-    andamento.tituloAba = andamento.tituloAba || document.title;
-    document.title = andamento.tituloAba;
-    Object.assign(andamento, { texto: 'Iniciando...', feitas, inicio: Date.now(), fim: 0, previsto: anterior,
-      titulo: 'Extraindo os conclusos' });
-    andamento.relogio = setInterval(desenharAndamento, 300);
-    const encerrar = (titulo, texto) => {
-      emAndamento = false;
-      Object.assign(andamento, { fim: Date.now(), titulo, texto });
-      document.title = titulo;   // dá para perceber de outra aba
-      desenharAndamento();
+  // ---- o passo seguinte, conforme a tela em que estamos ----
+  let agindo = false;
+  async function passo() {
+    let plano = lerPlano();
+    if (!plano || !plano.ativo || agindo) return false;
+    const tela = telaAtual();
+    if (!tela) return false;
+    const orgao = plano.orgaos[plano.p];
+    const clicar = (elemento, o_que, depois) => {
+      if (!elemento) throw new Error('Não encontrei o botão ou link para: ' + o_que + '.');
+      if (++plano.passos > 300) throw new Error('Muitos passos sem concluir. A extração foi interrompida por segurança.');
+      log('automático: ' + o_que);
+      plano.texto = o_que;
+      depois && depois(plano);
+      gravarPlano(plano);
+      agindo = true;
+      setTimeout(() => { agindo = false; }, 8000);   // se o clique não trocou a tela, tenta de novo
+      elemento.click();
+      return true;
+    };
+    const irParaInicio = () => {
+      const icone = iconeMesa(document);
+      if (icone) return clicar(icone, 'retornar à seleção de assessorados');
+      return clicar(acharLink(/^Início$/i), 'Início');
     };
     try {
-      const orgaos = cartoes((await esperar(ehOrgaos, 'tela dos órgãos julgadores')).d, TELA_ORGAOS).map(c => c.nome);
-      if (!orgaos.length) throw new Error('Nenhum órgão julgador encontrado na tela.');
-      sessionStorage.removeItem(CHAVE);   // o relatório conterá somente esta extração
-      const abrirOrgao = async orgao => {
-        await voltarAoInicio();
-        const tela = await esperar(ehOrgaos, 'tela dos órgãos julgadores');
-        const c = cartoes(tela.d, TELA_ORGAOS).find(x => x.nome === orgao);
-        if (!c) log('automático: cartões vistos: ' + cartoes(tela.d, TELA_ORGAOS).map(x => x.nome).join(' | '));
-        return clicar(c && c.a, d => ehAssessorias(d) || ehMesa(d), orgao);
-      };
-      for (const orgao of orgaos) {
-        aviso('Abrindo ' + orgao);
-        const tela = await abrirOrgao(orgao);
-        if (!ehAssessorias(tela.d)) { await extrairAtual(orgao, '', feitas); continue; }
-        const assessorias = cartoes(tela.d, TELA_ASSESSORIAS).map(c => c.nome);
-        for (let i = 0; i < assessorias.length; i++) {
-          const escolha = i === 0 ? tela : await abrirOrgao(orgao);
-          const c = cartoes(escolha.d, TELA_ASSESSORIAS).find(x => x.nome === assessorias[i]);
-          await clicar(c && c.a, ehMesa, assessorias[i]);
-          await extrairAtual(orgao, assessorias[i], feitas);
-        }
+      if (tela === 'magistrados') {
+        const c = cartoes(document, TELA_MAGISTRADOS).find(x => ASSESSORADO.test(x.nome));
+        return clicar(c && c.a, 'assessorado 1º Vice Presidente');
       }
-      aviso('Voltando à tela inicial...');
-      await voltarAoInicio();
-      try { localStorage.setItem(CHAVE_DURACAO, String(Math.round((Date.now() - andamento.inicio) / 1000))); } catch (e) { /* ignora */ }
-      const incompleta = feitas.some(f => f.includes('INCOMPLETO'));
-      encerrar(incompleta ? 'Extração concluída com falta de registros' : 'Extração concluída', '');
+      if (tela === 'orgaos') {
+        if (plano.fase === 'fim') {
+          const duracao = Math.round((Date.now() - plano.inicio) / 1000);
+          try { localStorage.setItem(CHAVE_DURACAO, String(duracao)); } catch (e) { /* ignora */ }
+          alterarPlano(p => { p.ativo = false; p.fim = Date.now(); p.texto = ''; });
+          return true;
+        }
+        const c = cartoes(document, TELA_ORGAOS).find(x => x.nome === orgao);
+        return clicar(c && c.a, orgao, p => { p.fase = 'apos'; });
+      }
+      if (tela === 'assessorias') {
+        const nomes = cartoes(document, TELA_ASSESSORIAS).map(x => x.nome);
+        plano.assessorias[orgao] = nomes;
+        const c = cartoes(document, TELA_ASSESSORIAS).find(x => x.nome === nomes[plano.a]);
+        return clicar(c && c.a, orgao + ' / ' + nomes[plano.a], p => { p.fase = 'ler'; p.assessorias = plano.assessorias; });
+      }
+      if (tela === 'mesa') {
+        if (plano.fase === 'abrir' || plano.fase === 'fim') return irParaInicio();
+        if (plano.fase === 'apos') plano.assessorias[orgao] = null;   // sem assessorias: abriu direto
+        return clicar(acharLink(/^Para analisar$/i), 'Conclusões / Para analisar', p => { p.fase = 'lendo'; p.assessorias = plano.assessorias; });
+      }
+      if (tela === 'lista') {
+        if (plano.fase !== 'lendo') return irParaInicio();
+        agindo = true;
+        const nomes = plano.assessorias[orgao];
+        const assessoria = nomes ? nomes[plano.a] : '';
+        const rotulo = assessoria ? orgao + ' / ' + assessoria : orgao;
+        const cab = (document.body.innerText.replace(/\s+/g, ' ').match(/Atribuição:\s*(.+?)\s*Data:/) || [])[1];
+        const igual = t => limpo(t).toLowerCase();
+        if (cab && ![orgao, assessoria].every(n => !n || igual(cab).includes(igual(n)))) {
+          throw new Error('A competência aberta não é a esperada (' + rotulo + ').');
+        }
+        const progresso = { set textContent(t) { alterarPlano(p => { p.texto = rotulo + ': ' + t; }); }, set disabled(v) { /* sem botão */ } };
+        if (!lerPlano().ativo) throw new Error('Extração cancelada.');
+        const r = await acumular(progresso, { nome: cab || rotulo });
+        const novo = alterarPlano(p => {
+          p.feitas.push(rotulo + ': ' + r.lidos + ' de ' + r.total + (r.lidos === r.total ? '' : ' (INCOMPLETO)'));
+          const lista = p.assessorias[orgao];
+          if (lista && p.a + 1 < lista.length) p.a++;
+          else { p.a = 0; p.p++; }
+          p.fase = p.p >= p.orgaos.length ? 'fim' : 'abrir';
+          p.texto = 'Voltando à tela inicial...';
+        });
+        agindo = false;
+        plano = novo;   // o clique de volta deve gravar o estado novo, não o antigo
+        return novo.ativo ? irParaInicio() : true;
+      }
     } catch (erro) {
+      agindo = false;
       console.error('[Conclusos] extração automática interrompida:', erro);
-      encerrar('Extração interrompida', erro.message);
+      parar(erro.message);
     }
+    return true;
   }
 
-  if (ehTopo) {
-    window.__conclusosExtrairTudo = extrairTudo;
-    return;
+  // Chamada a cada tela: desenha o aviso e tenta o passo até conseguir (a tela pode estar carregando).
+  function retomar() {
+    const plano = lerPlano();
+    if (!plano) return;
+    desenharAndamento();
+    setInterval(() => {
+      const p = lerPlano();
+      if (!p) return;
+      desenharAndamento();
+      if (p.ativo && !agindo) {
+        passo();
+        // Parado numa tela que o script não reconhece: avisa em vez de ficar esperando para sempre.
+        if (Date.now() - p.ultimo > 120000) parar('A tela esperada não apareceu. O Projudi pode ter mudado ou a sessão expirou.');
+      }
+    }, 500);
   }
+
+  function extrairTudo() {
+    const orgaos = cartoes(document, TELA_ORGAOS).map(c => c.nome);
+    if (!orgaos.length) throw new Error('Nenhum órgão julgador encontrado na tela.');
+    let anterior = 0;
+    try { anterior = Number(localStorage.getItem(CHAVE_DURACAO)) || 0; } catch (e) { /* sem previsão */ }
+    sessionStorage.removeItem(CHAVE);   // o relatório conterá somente esta extração
+    gravarPlano({ ativo: true, orgaos, p: 0, a: 0, fase: 'abrir', assessorias: {}, feitas: [], inicio: Date.now(),
+      previsto: anterior, texto: 'Iniciando...', passos: 0, erro: '', fim: 0 });
+    log('extração automática iniciada: ' + orgaos.length + ' órgão(s)');
+    retomar();
+  }
+
+  retomar();
+  if (!form && !telaInicial) return;   // telas intermediárias: só conduzem a extração
 
   const painel = document.createElement('div');
   painel.id = 'painelConclusos';
@@ -1978,23 +2017,21 @@
   };
   const btnAcumular = form ? criar('Acumular conclusos', b => acumular(b)) : null;
   if (telaInicial) {
-    criar('Extrair todas as competências', () => {
-      const rodar = window.top.__conclusosExtrairTudo;
-      if (!rodar) { alert('Recarregue a página do Projudi (F5) para ativar a extração automática.'); return; }
-      if (Object.keys(lerAcumulado()).length &&
-        !confirm('Os dados já acumulados serão substituídos pela nova extração. (O histórico não é apagado.) Continuar?')) return;
-      rodar();
+    criar('Extrair todas as competências', async () => {
+      try {
+        log('clique em "Extrair todas as competências"');
+        if (Object.keys(lerAcumulado()).length &&
+          !(await perguntar('Os dados já acumulados serão substituídos pela nova extração. (O histórico não é apagado.)'))) return;
+        extrairTudo();
+      } catch (erro) {
+        console.error('[Conclusos] falha ao iniciar:', erro);
+        await avisar('Não foi possível iniciar a extração: ' + (erro && erro.message || erro));
+      }
     });
   }
-  if (form) {
-    window.__conclusosLer = (nome, status) => {
-      const progresso = { set textContent(t) { status(t); }, set disabled(v) { /* sem botão */ } };
-      return acumular(progresso, { nome });
-    };
-  }
   criar('Relatório', () => abrirRelatorio());
-  criar('Limpar', () => {
-    if (confirm('Apagar o que foi acumulado? (O histórico não é apagado.)')) {
+  criar('Limpar', async () => {
+    if (await perguntar('Apagar o que foi acumulado? (O histórico não é apagado.)')) {
       sessionStorage.removeItem(CHAVE);
       log('dados acumulados apagados');
       atualizarPainel();
@@ -2011,5 +2048,5 @@
   }
   atualizarPainel();
   document.body.appendChild(painel);
-  log('script 7.3 ativo nesta tela');
+  log('script 8.1 ativo nesta tela');
 })();
