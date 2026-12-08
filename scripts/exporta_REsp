@@ -1,0 +1,1011 @@
+// ==UserScript==
+// @name         Projudi - exportar peça REsp
+// @namespace    tjpr.projudi.resp
+// @version      4.1
+// @description  Em "Conclusões para Analisar", salva o 1º PDF do evento 1 de cada recurso (em MD; PDF só se a conversão não for completa)
+// @match        https://*.tjpr.jus.br/*
+// @require      https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js#sha256=5b5799e6f8c680663207ac5b42ee14eed2a406fa7af48f50c154f0c0b1566946
+// @resource     pdfWorker https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js#sha256=feabdf309770ed24bba31a5467836cdc8cf639c705af27d52b585b041bb8527b
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_getTab
+// @grant        GM_saveTab
+// @grant        GM_download
+// @grant        GM_addElement
+// @grant        GM_getResourceText
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const TIPO = 'Recurso Especial Cível';
+  const PASTA = 'Recursos_Especiais';           // dentro da pasta de Downloads
+  const NUMERO = /\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}/;
+  const CHAVE = 'projudiResp';
+  const SOBRESTADO = 'PROCESSO SUSPENSO POR RECURSO ESPECIAL REPETITIVO';
+
+  // ---------- estado (sobrevive às trocas de página) ----------
+  const inicial = () => ({
+    fase: 'parado', total: null, inicio: 1, atual: null, desde: 0, falhas: 0, resultados: {}, partes: {}, msg: '',
+    tempo: 0, marca: null, medidos: 0, filtro: '', lote: {}
+  });
+  // completa o que faltar, inclusive quando o valor guardado está vazio
+  const ler = () => Object.assign(inicial(), GM_getValue(CHAVE) || {});
+  const gravar = (mudancas) => {
+    const e = Object.assign(ler(), mudancas);
+    GM_setValue(CHAVE, e);
+    return e;
+  };
+  const abaAtiva = () => new Promise((ok) => GM_getTab((t) => ok(!!t.projudiResp)));
+  const marcarAba = () => new Promise((ok) => GM_getTab((t) => { t.projudiResp = true; GM_saveTab(t, ok); }));
+
+  const CONFIG = 'projudiRespConfig';
+  const lerConfig = () => Object.assign({ max: 0, conta: 'todos', agrupador: '', localizador: '', conclusao: '', recolhido: false, simultaneos: 3 },
+    GM_getValue(CONFIG) || {});
+
+  // ---------- logs no console (filtre por "RESP") ----------
+  const prefixo = () => `[RESP ${new Date().toLocaleTimeString('pt-BR')}]`;
+  const log = {
+    info: (...a) => console.info(prefixo(), ...a),
+    aviso: (...a) => console.warn(prefixo(), ...a),
+    erro: (...a) => console.error(prefixo(), ...a)
+  };
+
+  const decorrido = (e) => e.tempo + (e.marca ? Date.now() - e.marca : 0);
+  function parar(msg, ehErro) {
+    (ehErro ? log.erro : log.info)('Parado:', msg);
+    return gravar({ fase: 'parado', atual: null, lote: {}, msg, tempo: decorrido(ler()), marca: null });
+  }
+  const salvosPara = (e, conta) => Object.values(e.resultados)
+    .filter((r) => r.situacao === 'ok' && (conta !== 'com' || r.pasta === 'Com decisão')).length;
+  const limiteAtingido = (e) => {
+    const cfg = lerConfig();
+    return cfg.max > 0 && salvosPara(e, cfg.conta) >= cfg.max;
+  };
+
+  // ---------- leitura da página ----------
+  const $$ = (sel, raiz = document) => [...raiz.querySelectorAll(sel)];
+  const txt = (el) => (el.innerText || el.value || '').trim();
+  const visivel = (el) => el.getClientRects().length > 0;
+  const corpo = () => (document.body ? document.body.innerText : '');
+  const botao = (nome) => $$('input[type=submit],input[type=button],button').find((b) => txt(b) === nome);
+  const selectTipo = () => $$('select').find((s) => [...s.options].some((o) => o.text.trim() === TIPO));
+  const ehLista = () => corpo().includes('Conclusões para Analisar') && !!selectTipo();
+
+  const ROTULO_CONCLUSAO = 'Tipo d[ea] Conclus[ãa]o';
+  function selectPorRotulo(rotulo) {
+    const re = new RegExp('^' + rotulo + '\\s*:?$', 'i');
+    return $$('select').find((s) => {
+      const tr = s.closest('tr');
+      return tr && [...tr.cells].some((td) => re.test(td.innerText.trim()));
+    }) || $$('select').find((s) => (s.name + s.id).toLowerCase().includes(rotulo.toLowerCase()));
+  }
+  const opcoesDe = (rotulo) => {
+    const s = selectPorRotulo(rotulo);
+    return s ? [...s.options].map((o) => o.text.trim()).filter((t) => t && !/^(--|selecione)/i.test(t)) : [];
+  };
+
+  // "Requerente" = recorrente e "Requerido" = recorrido, na coluna Partes da linha do recurso
+  function partesDaLinha(link) {
+    for (let tr = link.closest('tr'); tr; tr = tr.parentElement.closest('tr')) {
+      if ($$('a', tr).filter((a) => NUMERO.test(a.textContent)).length > 1) break;
+      const achado = { recorrentes: [], recorridos: [] };
+      $$('td, th', tr).forEach((td) => {
+        const m = td.innerText.trim().match(/^(Requerente|Recorrente|Requerido|Recorrido)\(?s?\)?\s*:$/i);
+        const ao_lado = m && td.nextElementSibling;
+        if (!ao_lado) return;
+        const itens = $$('li', ao_lado);
+        const nomes = (itens.length ? itens.map((li) => li.innerText) : ao_lado.innerText.split('\n'))
+          .map((n) => n.replace(/\([^)]*\)\s*$/, '').replace(/\s+/g, ' ').trim().toUpperCase())
+          .filter((n) => /[A-ZÀ-Ú]{2}/.test(n));
+        achado[/ente/i.test(m[1]) ? 'recorrentes' : 'recorridos'].push(...nomes);
+      });
+      if (achado.recorrentes.length || achado.recorridos.length) return achado;
+    }
+    return null;
+  }
+
+  function contagem() {
+    const m = corpo().match(/(\d+)\s+registro\(s\)\s+encontrado\(s\)(?:,\s*exibindo de\s+(\d+)\s+até\s+(\d+))?/);
+    return m ? { total: +m[1], ini: +(m[2] || 1), fim: +(m[3] || m[1]) } : null;
+  }
+
+  // Linhas: [+ Arquivos] [seq] [data hora] [evento] [movimentado por].
+  // Só a última célula conta para "Desembargador" (o texto do evento também cita o cargo).
+  function movimentos() {
+    if (!corpo().includes('Movimentado Por')) return [];
+    return $$('tr').filter(visivel).map((tr) => {
+      const c = [...tr.children].map((td) => td.innerText.trim());
+      const d = c.findIndex((t) => /^\d{2}\/\d{2}\/\d{4}\s+\d{2}:\d{2}/.test(t));
+      if (d < 1 || !/^\d+$/.test(c[d - 1]) || c.length < d + 3) return null;
+      const titulo = c[d + 1].split('\n')[0].replace(/\s+/g, ' ').trim().toUpperCase();
+      return { tr, seq: +c[d - 1], titulo, por: c[c.length - 1] };
+    }).filter(Boolean);
+  }
+
+  // O clique é disparado dentro da própria página: o Chrome bloqueia links "javascript:"
+  // clicados a partir do ambiente isolado da extensão.
+  function clicarNaPagina(el) {
+    el.setAttribute('data-resp-clique', '1');
+    try {
+      GM_addElement(document.documentElement, 'script', {
+        textContent: "(function(){var e=document.querySelector('[data-resp-clique]');" +
+          "if(e){e.removeAttribute('data-resp-clique');e.click();}})();"
+      }).remove();
+    } catch (err) {
+      log.aviso('Clique pela página falhou, usando clique direto:', err);
+    }
+    if (el.hasAttribute('data-resp-clique')) {   // não executou na página
+      el.removeAttribute('data-resp-clique');
+      el.click();
+    }
+  }
+
+  // evita clicar de novo enquanto a página ainda responde
+  const cliques = {};
+  function clicar(chave, el, intervalo = 8000) {
+    if (Date.now() - (cliques[chave] || 0) < intervalo) return false;
+    cliques[chave] = Date.now();
+    clicarNaPagina(el);
+    return true;
+  }
+
+  // ---------- gravação ----------
+  const salvar = (nome, blob) => new Promise((ok, erro) => GM_download({
+    url: blob,
+    name: nome,
+    saveAs: false,
+    conflictAction: 'overwrite',
+    onload: ok,
+    onerror: (e) => {
+      log.erro('GM_download falhou:', nome, e.error, e.details || '');
+      erro(new Error('download recusado (' + (e.error || '?') + '): confira as configurações do Tampermonkey'));
+    },
+    ontimeout: () => erro(new Error('download demorou demais'))
+  }));
+
+  let leitor = null;
+  function prepararLeitor() {
+    if (leitor && pdfjsLib.GlobalWorkerOptions.workerPort === leitor) return;
+    const codigo = GM_getResourceText('pdfWorker');
+    if (!codigo) throw new Error('o Tampermonkey não carregou o leitor de PDF (@resource pdfWorker)');
+    leitor = new Worker(URL.createObjectURL(new Blob([codigo], { type: 'text/javascript' })));
+    leitor.addEventListener('error', (ev) => log.erro('Leitor de PDF:', ev.message));
+    pdfjsLib.GlobalWorkerOptions.workerPort = leitor;
+  }
+  const descrever = (err) => [err && err.name, err && err.message, err && err.details].filter(Boolean).join(' | ') || String(err);
+
+  // carimbos que o Projudi imprime em todas as páginas (cabeçalho e faixa lateral)
+  const CARIMBOS = [
+    /PROJUDI\s*-\s*(?:Recurso|Processo):[^\n]*?Ref\.\s*mov\.[\s\S]{0,400}?Arq:[^\n]*/g,
+    /Documento\s+assinado\s+digitalmente,\s*conforme\s+MP[\s\S]{0,200}?TJPR\s*\/\s*OE/g,
+    /Valida[çc][ãa]o\s+deste\s+em\s+https?:\/\/\S*projudi\S*\s*-\s*Identificador:(?:\s*[A-Z0-9]{5}){4}/g
+  ];
+  const limparCarimbos = (texto) => CARIMBOS.reduce((t, re) => t.replace(re, ''), texto)
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+
+  async function paraMarkdown(bytes, numero, original) {
+    prepararLeitor();
+    // isEvalSupported:false impede que um PDF malicioso execute código (CVE-2024-4367)
+    const doc = await pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise;
+    let md = `# ${numero} - ${TIPO}\n\nArquivo original: ${original}\n`;
+    const vazias = [];
+    let visiveis = 0;
+    let letras = 0;
+    for (let p = 1; p <= doc.numPages; p++) {
+      const conteudo = await (await doc.getPage(p)).getTextContent();
+      const texto = limparCarimbos(conteudo.items.map((i) => i.str + (i.hasEOL ? '\n' : '')).join(''));
+      const cheios = texto.replace(/\s/g, '');
+      visiveis += cheios.length;
+      letras += (cheios.match(/[A-Za-zÀ-ÿ0-9]/g) || []).length;
+      if (cheios.length < 40) vazias.push(p);   // sem os carimbos, quase nada: provável imagem
+      md += `\n## Página ${p}\n\n${texto}\n`;
+    }
+    const paginas = doc.numPages;
+    await doc.destroy();
+    let obs = '';
+    if (vazias.length === paginas) obs = 'sem texto: PDF digitalizado, precisa de OCR';
+    else if (vazias.length) obs = `páginas sem texto (imagem?): ${vazias.join(', ')}`;
+    else if (letras < visiveis * 0.6) obs = 'texto ilegível na conversão';
+    return { md, obs };
+  }
+
+  // ---------- relatório HTML interativo (um único arquivo, sem nada externo) ----------
+  const MODELO = `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Relatório - Recursos Especiais Cíveis</title><style>
+*{box-sizing:border-box}body{font:13px "Segoe UI",system-ui,sans-serif;background:#f6f6f1;color:#2f332a;margin:0;padding:24px;max-width:1200px;margin:auto}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 8px}small{color:#74786a}
+.cartoes{display:flex;flex-wrap:wrap;gap:10px;margin:18px 0}
+.cartao{background:#fff;border:1px solid #e0e1d6;border-radius:10px;padding:12px 18px;min-width:150px;cursor:pointer;text-align:left;font:inherit;color:inherit}
+.cartao b{display:block;font-size:26px}.cartao.ativo{border-color:#5b6347;box-shadow:0 0 0 2px #5b6347}
+.controles{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+input,select,button.acao{font:inherit;padding:6px 10px;border:1px solid #cfd1c3;border-radius:6px;background:#fff}
+input{min-width:320px}button.acao{cursor:pointer}
+.duas{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:14px}
+section{background:#fff;border:1px solid #e0e1d6;border-radius:10px;padding:14px;margin-bottom:14px;overflow:auto}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:5px 8px;border-bottom:1px solid #eeeee6;vertical-align:top}
+th{cursor:pointer;font-size:11px;text-transform:uppercase;color:#74786a;white-space:nowrap}
+td.n,th.n{text-align:right}tr.parte{cursor:pointer}tr.parte:hover{background:#f0f1e9}
+.barra{height:4px;background:#9aa578;border-radius:9px;margin-top:3px}
+</style></head><body>
+<h1>Recursos Especiais Cíveis</h1><small id="cab"></small>
+<div class="cartoes" id="cartoes"></div>
+<div class="controles"><input id="busca" placeholder="Buscar parte ou número do recurso">
+<select id="topo"><option value="10">10 maiores</option><option value="25">25 maiores</option><option value="50">50 maiores</option><option value="0">todas</option></select>
+<button class="acao" id="limpar">Limpar filtros</button><button class="acao" id="exportar">Exportar visão em CSV</button></div>
+<div class="duas"><section><h2>Maiores recorrentes</h2><table id="recorrentes"></table></section>
+<section><h2>Maiores recorridos</h2><table id="recorridos"></table></section></div>
+<section><h2 id="tituloLista"></h2><table id="lista"></table></section>
+<script>
+var D = __DADOS__;
+var estado = {sit: 'todos', busca: '', topo: 10, ordem: {}};
+var $ = function (id) { return document.getElementById(id); };
+var SITUACOES = [
+  ['todos', 'Analisados', function () { return true; }],
+  ['exportados', 'Exportados', function (r) { return r.situacao === 'ok'; }],
+  ['suspensos', 'Com suspensão', function (r) { return r.situacao === 'ignorado'; }],
+  ['com', 'Com decisão', function (r) { return r.pasta === 'Com decisão'; }],
+  ['sem', 'Sem decisão', function (r) { return r.pasta === 'Sem decisão'; }],
+  ['erros', 'Erros', function (r) { return r.situacao === 'erro'; }]];
+function el(tag, texto, classe) { var e = document.createElement(tag); if (texto !== undefined) e.textContent = texto; if (classe) e.className = classe; return e; }
+function sem(t) { return String(t).normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase(); }
+function visiveis() {
+  var f = SITUACOES.filter(function (s) { return s[0] === estado.sit; })[0][2];
+  var q = sem(estado.busca);
+  return D.registros.filter(function (r) { return f(r) && (!q || sem([r.numero].concat(r.recorrentes, r.recorridos).join(' ')).indexOf(q) >= 0); });
+}
+function tabela(id, colunas, linhas, aoClicar) {
+  var t = $(id), o = estado.ordem[id];
+  if (o) linhas.sort(function (a, b) { var x = a[o.i], y = b[o.i]; return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y), 'pt-BR')) * o.d; });
+  t.textContent = '';
+  var cab = t.insertRow();
+  colunas.forEach(function (c, i) {
+    var th = el('th', c + (o && o.i === i ? (o.d > 0 ? ' ▲' : ' ▼') : ''), linhas[0] && typeof linhas[0][i] === 'number' ? 'n' : '');
+    th.onclick = function () { estado.ordem[id] = {i: i, d: o && o.i === i ? -o.d : (i ? -1 : 1)}; desenhar(); };
+    cab.appendChild(th);
+  });
+  var maior = Math.max.apply(null, [1].concat(linhas.map(function (l) { return typeof l[1] === 'number' ? l[1] : 0; })));
+  linhas.forEach(function (l) {
+    var tr = t.insertRow();
+    l.forEach(function (v, i) {
+      var td = el('td', v, typeof v === 'number' ? 'n' : '');
+      if (aoClicar && i === 0) { var b = el('div', undefined, 'barra'); b.style.width = (100 * l[1] / maior) + '%'; td.appendChild(b); }
+      tr.appendChild(td);
+    });
+    if (aoClicar) { tr.className = 'parte'; tr.onclick = function () { aoClicar(l); }; }
+  });
+}
+function ranking(id, campo, regs) {
+  var m = new Map();
+  regs.forEach(function (r) {
+    new Set(r[campo]).forEach(function (nome) {
+      var l = m.get(nome) || [nome, 0, 0, 0, 0];
+      l[1]++; if (r.pasta === 'Com decisão') l[2]++; if (r.pasta === 'Sem decisão') l[3]++; if (r.situacao === 'ignorado') l[4]++;
+      m.set(nome, l);
+    });
+  });
+  var linhas = Array.from(m.values()).sort(function (a, b) { return b[1] - a[1] || a[0].localeCompare(b[0], 'pt-BR'); });
+  if (estado.topo) linhas = linhas.slice(0, estado.topo);
+  tabela(id, ['Parte', 'Recursos', 'Com decisão', 'Sem decisão', 'Suspensos'], linhas, function (l) { estado.busca = $('busca').value = l[0]; desenhar(); });
+}
+function linhasDaLista(regs) {
+  return regs.map(function (r) {
+    var sit = r.situacao === 'ok' ? r.pasta : r.situacao === 'ignorado' ? 'Suspenso' : 'Erro';
+    return [r.numero, sit, r.recorrentes.join('; '), r.recorridos.join('; '), r.observacao || ''];
+  });
+}
+var COLUNAS = ['Recurso', 'Situação', 'Recorrentes', 'Recorridos', 'Observação'];
+function desenhar() {
+  var q = estado.busca, s = estado.sit;
+  var cartoes = $('cartoes'); cartoes.textContent = '';
+  SITUACOES.forEach(function (x) {
+    var b = el('button', undefined, 'cartao' + (s === x[0] ? ' ativo' : ''));
+    b.appendChild(el('b', D.registros.filter(x[2]).length)); b.appendChild(el('span', x[1]));
+    b.onclick = function () { estado.sit = x[0]; desenhar(); };
+    cartoes.appendChild(b);
+  });
+  var regs = visiveis();
+  ranking('recorrentes', 'recorrentes', regs);
+  ranking('recorridos', 'recorridos', regs);
+  var mostrar = linhasDaLista(regs);
+  $('tituloLista').textContent = 'Recursos (' + mostrar.length + (mostrar.length > 500 ? ', exibindo 500; use a busca ou exporte' : '') + ')';
+  tabela('lista', COLUNAS, mostrar.slice(0, 500));
+}
+$('cab').textContent = 'Gerado em ' + D.gerado + ' | no filtro do Projudi: ' + (D.total === null ? '?' : D.total) +
+  ' | tipo de conclusão: ' + D.conclusao + ' | agrupador: ' + D.agrupador + ' | localizador: ' + D.localizador + ' | sem partes identificadas: ' +
+  D.registros.filter(function (r) { return !r.recorrentes.length && !r.recorridos.length; }).length;
+$('busca').oninput = function () { estado.busca = this.value; desenhar(); };
+$('topo').onchange = function () { estado.topo = Number(this.value); desenhar(); };
+$('limpar').onclick = function () { estado.sit = 'todos'; estado.busca = $('busca').value = ''; estado.ordem = {}; desenhar(); };
+$('exportar').onclick = function () {
+  var linhas = [COLUNAS].concat(linhasDaLista(visiveis()));
+  var csv = '\\ufeff' + linhas.map(function (l) { return l.map(function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; }).join(';'); }).join('\\r\\n');
+  var a = el('a'); a.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'})); a.download = 'visao.csv'; a.click();
+};
+desenhar();
+<\/script></body></html>`;
+
+  function montarRelatorio() {
+    const e = ler();
+    const cfg = lerConfig();
+    const dados = {
+      gerado: new Date().toLocaleString('pt-BR'),
+      total: e.total,
+      agrupador: cfg.agrupador || 'como na tela',
+      localizador: cfg.localizador || 'como na tela',
+      conclusao: cfg.conclusao || 'como na tela',
+      registros: Object.entries(e.resultados).map(([numero, r]) => ({
+        numero, situacao: r.situacao, pasta: r.pasta || '', observacao: r.observacao || '',
+        recorrentes: (e.partes[numero] || {}).recorrentes || [],
+        recorridos: (e.partes[numero] || {}).recorridos || []
+      }))
+    };
+    // "<" escapado: um nome de parte não consegue fechar o bloco de script
+    return MODELO.replace('__DADOS__', () => JSON.stringify(dados).replace(/</g, '\\u003c'));
+  }
+
+  async function baixarRelatorio() {
+    const blob = new Blob([montarRelatorio()], { type: 'text/html' });
+    try {
+      await salvar(`${PASTA}/relatorio.html`, blob);
+    } catch (err) {
+      log.aviso('Relatório não pôde ir para a subpasta (inclua .html nas extensões do Tampermonkey). Baixando direto.', err);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'relatorio_recursos_especiais.html';
+      (document.body.tagName === 'FRAMESET' ? document.documentElement : document.body).appendChild(a);
+      a.click();
+      a.remove();
+    }
+  }
+
+  async function baixarCSV() {
+    const cab = ['numero', 'situacao', 'pasta', 'formato', 'arquivo_original', 'movimentos_desembargador', 'recorrentes', 'recorridos', 'observacao', 'data_hora'];
+    const { resultados, partes } = ler();
+    const todos = Object.entries(resultados).map(([n, r]) => [n, Object.assign({
+      recorrentes: ((partes[n] || {}).recorrentes || []).join(' | '),
+      recorridos: ((partes[n] || {}).recorridos || []).join(' | ')
+    }, r)]);
+    const gerar = (nome, itens) => {
+      const linhas = itens.map(([numero, r]) =>
+        cab.map((c) => `"${String(c === 'numero' ? numero : r[c] || '').replace(/"/g, '""')}"`).join(';'));
+      const csv = '\ufeff' + [cab.join(';'), ...linhas].join('\r\n');
+      return salvar(`${PASTA}/${nome}`, new Blob([csv], { type: 'text/csv' }));
+    };
+    try {
+      await gerar('controle.csv', todos);
+      await gerar('ignorados_sobrestados.csv', todos.filter(([, r]) => r.situacao === 'ignorado'));
+      await baixarRelatorio();
+    } catch (err) {
+      log.erro('Falha ao gravar os CSVs ou o relatório:', err);
+      gravar({ msg: err.message });
+    }
+  }
+
+  function registrar(numero, dados, causa) {
+    const e = ler();
+    e.resultados[numero] = Object.assign({ data_hora: new Date().toLocaleString('pt-BR'), filtro: e.filtro }, dados);
+    e.falhas = dados.situacao === 'erro' ? e.falhas + 1 : 0;
+    e.medidos += 1;
+    e.atual = null;
+    delete e.lote[numero];
+    e.msg = `${numero}: ${dados.pasta || dados.observacao}`;
+    GM_setValue(CHAVE, e);
+    if (dados.situacao === 'erro') log.erro(`Recurso ${numero}:`, dados.observacao, causa || '');
+    else log.info(`Recurso ${numero}:`, dados.situacao, dados.pasta || dados.observacao);
+
+    if (e.falhas >= 3) {
+      parar('Parei após 3 erros seguidos. Último: ' + dados.observacao, true);
+      baixarCSV();
+    } else if (limiteAtingido(e)) {
+      parar(`Limite de ${lerConfig().max} exportações atingido.`);
+      baixarCSV();
+    }
+  }
+
+  // ---------- passos ----------
+  // quadros de trabalho: um processo em cada, dentro da própria lista
+  const dentroDeTrabalho = () => {
+    for (let w = window; w !== window.top; w = w.parent) {
+      try { if (/^respT\d$/.test(w.name)) return true; } catch (err) { /* quadro de outra origem */ }
+    }
+    return false;
+  };
+  let mesa = null;
+  function montarMesa(quantos) {
+    if (mesa && mesa.isConnected && mesa.childElementCount === quantos) return mesa;
+    desmontarMesa();
+    mesa = document.createElement('div');
+    mesa.id = 'resp-mesa';
+    mesa.style.cssText = 'position:fixed;inset:0;z-index:2147483646;display:flex;gap:4px;background:#8b8e82';
+    for (let i = 1; i <= quantos; i++) {
+      const caixa = document.createElement('div');
+      caixa.style.cssText = 'flex:1;position:relative;overflow:hidden;background:#fff';
+      const quadro = document.createElement('iframe');
+      quadro.name = 'respT' + i;
+      // desenhado em tamanho normal e reduzido, para acompanhar os três
+      quadro.style.cssText = 'position:absolute;left:0;top:0;border:0;width:250%;height:250%;transform:scale(.4);transform-origin:0 0';
+      caixa.appendChild(quadro);
+      mesa.appendChild(caixa);
+    }
+    document.body.appendChild(mesa);
+    return mesa;
+  }
+  function desmontarMesa() {
+    if (mesa) mesa.remove();
+    mesa = null;
+  }
+
+  function abrirNoQuadro(link, vaga) {
+    const quadro = mesa.querySelector(`iframe[name="respT${vaga}"]`);
+    const href = link.getAttribute('href') || '';
+    if (href && !/^(#|javascript)/i.test(href)) {
+      quadro.src = link.href;
+      return;
+    }
+    const antes = link.getAttribute('target');
+    link.target = quadro.name;
+    clicarNaPagina(link);
+    if (antes === null) link.removeAttribute('target');
+    else link.target = antes;
+  }
+
+  // abre até "simultaneos" recursos desta página; devolve false quando a página acabou
+  let loteDesta = false;
+  function passoLote(links) {
+    let e = ler();
+    if (!loteDesta) {                        // página recarregada: os quadros anteriores sumiram
+      loteDesta = true;
+      e = gravar({ lote: {} });
+    }
+    for (const [numero, item] of Object.entries(e.lote)) {
+      if (Date.now() - item.desde > 90000) {
+        registrar(numero, { situacao: 'erro', observacao: 'o recurso não respondeu no quadro em 90 segundos' });
+      }
+    }
+    e = ler();
+    if (e.fase === 'parado') return true;
+
+    const cfg = lerConfig();
+    montarMesa(e.simultaneos);
+    const abertos = Object.keys(e.lote);
+    const ocupadas = Object.values(e.lote).map((i) => i.vaga);
+    const vaga = [...Array(e.simultaneos).keys()].map((i) => i + 1).find((v) => !ocupadas.includes(v));
+    // não abre além do que ainda falta para o máximo
+    const cabe = !cfg.max || salvosPara(e, cfg.conta) + abertos.length < cfg.max;
+    const proximo = links.find((a) => {
+      const n = a.textContent.match(NUMERO)[0];
+      return !e.resultados[n] && !e.lote[n];
+    });
+    if (proximo && vaga && cabe) {
+      const numero = proximo.textContent.match(NUMERO)[0];
+      gravar({ lote: Object.assign({}, e.lote, { [numero]: { desde: Date.now(), vaga } }) });
+      log.info(`Abrindo ${numero} no quadro ${vaga}`);
+      abrirNoQuadro(proximo, vaga);
+      return true;
+    }
+    return !!proximo || abertos.length > 0;
+  }
+
+  // resultado enviado por um quadro de trabalho
+  window.addEventListener('message', (ev) => {
+    const d = ev.data;
+    if (!d || d.origem !== 'resp-resultado' || !ehLista() || dentroDeTrabalho()) return;
+    if (ev.origin !== location.origin && !/^https:\/\/[\w-]+\.tjpr\.jus\.br$/.test(ev.origin)) return;
+    abaAtiva().then((ativa) => {
+      if (ativa && ler().lote[d.numero]) registrar(d.numero, d.dados);
+    });
+  });
+
+  let filtreiAqui = 0;
+  function passoLista() {
+    let e = ler();
+    const c = contagem();
+
+    if (e.fase === 'filtrar') {
+      const s = selectTipo();
+      s.value = [...s.options].find((o) => o.text.trim() === TIPO).value;
+      $$('select').forEach((sel) => {           // maior "Registros por Página"
+        const n = [...sel.options].map((o) => o.text.trim());
+        if (n.includes('20') && n.every((t) => /^\d+$/.test(t))) {
+          sel.value = [...sel.options].reduce((a, b) => (+b.text > +a.text ? b : a)).value;
+        }
+      });
+      const cfg = lerConfig();
+      for (const [rotulo, valor, nome] of [[ROTULO_CONCLUSAO, cfg.conclusao, 'Tipo de conclusão'],
+        ['Agrupador', cfg.agrupador, 'Agrupador'], ['Localizador', cfg.localizador, 'Localizador']]) {
+        if (!valor) continue;                    // vazio: mantém o que estiver na tela
+        const sel = selectPorRotulo(rotulo);
+        const op = sel && [...sel.options].find((o) => o.text.trim() === valor);
+        if (!op) return void parar(`${nome} "${valor}" não encontrado na tela.`, true);
+        sel.value = op.value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      log.info('Filtrando:', TIPO, '| tipo de conclusão:', cfg.conclusao || '(tela)', '| agrupador:', cfg.agrupador || '(tela)', '| localizador:', cfg.localizador || '(tela)');
+      gravar({ fase: 'filtrando', desde: Date.now(), filtro: `${cfg.agrupador}|${cfg.localizador}|${cfg.conclusao}` });
+      filtreiAqui = Date.now();
+      clicarNaPagina(botao('Filtrar'));
+      return;
+    }
+    if (e.fase === 'filtrando') {
+      if (filtreiAqui) {                      // ainda é a página anterior ao clique
+        if (Date.now() - filtreiAqui > 90000) parar('O Projudi não respondeu ao filtro em 90 segundos.', true);
+        return;
+      }
+      if (Date.now() - e.desde < 1000) return;
+      if (!c) {
+        if (Date.now() - e.desde > 90000) parar('O filtro não devolveu resultados.', true);
+        return;
+      }
+      e = gravar({ fase: 'rodando', total: c.total, inicio: 1, msg: `Total de ocorrências: ${c.total}` });
+    }
+    if (!c) return;
+
+    if (e.simultaneos > 1) {
+      if (limiteAtingido(e)) {
+        desmontarMesa();
+        parar(`Limite de ${lerConfig().max} exportações atingido.`);
+        return void baixarCSV();
+      }
+    } else if (e.atual) {   // abriu e não chegou ao recurso, ou voltou sem registrar
+      if (Date.now() - e.desde > 60000) registrar(e.atual, { situacao: 'erro', observacao: 'o recurso não abriu' });
+      return;
+    }
+    if (limiteAtingido(e)) {
+      parar(`Limite de ${lerConfig().max} exportações atingido.`);
+      return void baixarCSV();
+    }
+    if (c.ini < e.inicio) return avancar(c);
+    if (c.ini !== e.inicio) e = gravar({ inicio: c.ini });
+
+    const links = $$('a').filter((a) => NUMERO.test(a.textContent));
+    // guarda as partes de todos os recursos da página (inclusive os já processados)
+    const novas = {};
+    for (const a of links) {
+      const n = a.textContent.match(NUMERO)[0];
+      if (e.partes[n]) continue;
+      const p = partesDaLinha(a);
+      if (p) novas[n] = p;
+    }
+    if (Object.keys(novas).length) e = gravar({ partes: Object.assign({}, e.partes, novas) });
+    else if (links.length && !Object.keys(e.partes).length) log.aviso('Não identifiquei as partes nesta página da lista.');
+    if (e.simultaneos > 1) {
+      if (passoLote(links)) return;
+      desmontarMesa();
+    }
+    const proximo = e.simultaneos > 1 ? null : links.find((a) => !e.resultados[a.textContent.match(NUMERO)[0]]);
+    if (proximo) {
+      gravar({ atual: proximo.textContent.match(NUMERO)[0], desde: Date.now() });
+      setTimeout(() => clicarNaPagina(proximo), 300);
+      return;
+    }
+    if (c.fim < c.total) {
+      gravar({ inicio: c.fim + 1 });
+      return avancar(c);
+    }
+    const salvos = Object.values(e.resultados).filter((r) => r.situacao === 'ok').length;
+    const ignorados = Object.values(e.resultados).filter((r) => r.situacao === 'ignorado').length;
+    parar(`Fim. Filtro: ${c.total} | salvos: ${salvos} | sobrestados: ${ignorados}`);
+    baixarCSV();
+  }
+
+  function avancar(c) {
+    const numero = String(Math.floor(c.fim / (c.fim - c.ini + 1)) + 1);
+    const link = $$('a').find((a) => a.textContent.trim() === numero)
+      || document.querySelector('a.arrowNextOn, a[class*="Next"], a[title*="róxim"]');
+    if (link) clicar('pagina' + c.ini, link);
+    else parar('Não achei o botão de próxima página.', true);
+  }
+
+  function voltar() {
+    const v = botao('Voltar');
+    if (v) clicar('voltar', v);
+  }
+
+  const tentativas = {};
+  const enviados = new Set();
+  const inicioDoc = {};
+  async function passoRecurso() {
+    const e = ler();
+    const naTela = (corpo().match(/Recurso\s+(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})/) || [])[1];
+    const paralelo = e.simultaneos > 1;
+    let numero = e.atual;
+    let desde = e.desde;
+    let concluir = registrar;
+    if (paralelo) {
+      if (!dentroDeTrabalho()) return voltar(); // tela principal: volta à lista
+      if (!naTela || !e.lote[naTela] || enviados.has(naTela)) return;
+      numero = naTela;                          // só trabalha o número que a própria tela mostra
+      desde = inicioDoc[numero] = inicioDoc[numero] || Date.now();
+      concluir = (n, dados) => {
+        if (enviados.has(n)) return;
+        enviados.add(n);
+        for (let w = window.parent; ; w = w.parent) {
+          w.postMessage({ origem: 'resp-resultado', numero: n, dados }, '*');
+          if (w === window.top) break;
+        }
+      };
+    } else {
+      if (!numero) return voltar();             // já registrado: volta à lista
+      if (naTela !== numero) {                  // nunca salva arquivo de outro processo
+        if (Date.now() - desde > 20000) registrar(numero, { situacao: 'erro', observacao: 'a tela mostra outro processo; nada foi salvo' });
+        return;
+      }
+    }
+    if (Date.now() - desde > 45000) {
+      const ev1 = movimentos().find((m) => m.seq === 1);
+      const pista = ev1 ? ev1.tr.cells[0].innerHTML.replace(/_tj=\w+/g, '_tj=...').replace(/\s+/g, ' ').slice(0, 300) : 'evento 1 ausente';
+      concluir(numero, { situacao: 'erro', observacao: 'tempo esgotado no recurso. Diagnóstico: ' + pista });
+      return;
+    }
+
+    const movs = movimentos();
+    if (!movs.length) {
+      const aba = $$('a,li,span,div,td').filter((el) => visivel(el) && el.textContent.trim() === 'Movimentações').pop();
+      if (aba) clicar('aba' + numero, aba);
+      return;
+    }
+    const um = movs.find((m) => m.seq === 1);
+    if (!um) return;
+
+    // sobrestado: não baixa nada, só entra na lista (vale o título do movimento, não a intimação sobre ele)
+    const suspensos = movs.filter((m) => m.titulo.includes(SOBRESTADO)).map((m) => m.seq);
+    if (suspensos.length) {
+      concluir(numero, { situacao: 'ignorado', observacao: 'já sobrestado (mov. ' + suspensos.join(' ') + ')' });
+      return;
+    }
+
+    // PDFs visíveis entre o evento 1 e o próximo movimento da tabela
+    const depois = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const seguinte = movs.find((m) => depois(um.tr, m.tr));
+    const link = $$('a').find((a) => visivel(a) && /\.pdf\s*$/i.test(a.textContent.trim()) &&
+      depois(um.tr, a) && (!seguinte || depois(a, seguinte.tr)));
+    if (!link) {
+      // tenta o ícone "+", depois o link e a célula, um de cada vez
+      const celula = um.tr.cells[0];
+      const alvos = [...$$('img, input[type=image]', celula), ...$$('a, [onclick]', celula), celula];
+      const n = tentativas[numero] || 0;
+      if (clicar('mais' + numero, alvos[n % alvos.length], 5000)) {
+        tentativas[numero] = n + 1;
+        if (n) log.aviso(`Recurso ${numero}: o "+" do evento 1 não abriu, tentativa ${n + 1}`, alvos[n % alvos.length]);
+      }
+      return;
+    }
+
+    try {
+      const href = link.getAttribute('href') || '';
+      if (!href || /^(#|javascript)/i.test(href)) throw new Error('o link do PDF não tem endereço direto');
+      const resposta = await fetch(link.href, { credentials: 'include' });
+      if (!resposta.ok) log.erro(`Recurso ${numero}: o servidor respondeu ${resposta.status} ao pedir o PDF`);
+      const bytes = new Uint8Array(await resposta.arrayBuffer());
+      if (String.fromCharCode(...bytes.slice(0, 4)) !== '%PDF') {
+        throw new Error('o arquivo não veio como PDF (sessão expirada ou outro formato)');
+      }
+      const decisoes = movs.filter((m) => /desembargador/i.test(m.por)).map((m) => m.seq);
+      const pasta = decisoes.length ? 'Com decisão' : 'Sem decisão';
+      const base = `${PASTA}/${pasta}/${numero} - ${TIPO}`;
+      const original = link.textContent.trim();
+
+      let obs = '';
+      let temMD = false;
+      try {
+        const r = await Promise.race([
+          paraMarkdown(bytes.slice(), numero, original),
+          new Promise((_, falha) => setTimeout(() => falha(new Error('a leitura do PDF passou de 90 segundos')), 90000))
+        ]);
+        await salvar(base + '.md', new Blob([r.md], { type: 'text/markdown' }));
+        temMD = true;
+        obs = r.obs;
+      } catch (err) {
+        log.erro(`Recurso ${numero}: falha ao gerar o MD: ${descrever(err)}`);
+        obs = 'MD falhou: ' + descrever(err);
+      }
+      // o PDF fica quando o MD não existe ou não representa o documento inteiro
+      const guardarPDF = !temMD || !!obs;
+      if (guardarPDF) await salvar(base + '.pdf', new Blob([bytes], { type: 'application/pdf' }));
+      if (obs) log.aviso(`Recurso ${numero}: PDF mantido (${obs})`);
+      concluir(numero, {
+        situacao: 'ok', pasta, arquivo_original: original,
+        formato: guardarPDF ? (temMD ? 'PDF + MD' : 'só PDF') : 'MD',
+        movimentos_desembargador: decisoes.join(' '), observacao: obs
+      });
+    } catch (err) {
+      log.erro(`Recurso ${numero}:`, descrever(err));
+      concluir(numero, { situacao: 'erro', observacao: err.message });
+    }
+  }
+
+  // ---------- painel (fica na moldura externa, que não recarrega) ----------
+  const CSS = `
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font:12px "Segoe UI",system-ui,sans-serif;background:#fbfbf8;color:#2f332a;border-top:3px solid #5b6347;overflow:auto}
+    .barra{display:flex;align-items:stretch;gap:14px;padding:8px 14px;min-width:max-content}
+    .col{display:flex;flex-direction:column;justify-content:center;gap:6px}
+    .col+.col{border-left:1px solid #e3e4da;padding-left:14px}
+    h1{font-size:14px;font-weight:600;color:#3d432f}
+    .selo{display:inline-block;align-self:flex-start;padding:2px 10px;border-radius:99px;font-size:11px;font-weight:600;background:#ecece4;color:#6b6f60}
+    .selo.on{background:#dff0d8;color:#2b6a23}
+    .msg{width:200px;height:32px;overflow:hidden;color:#6b6f60;line-height:16px}
+    .trilho{width:250px;height:8px;background:#e7e8de;border-radius:99px;overflow:hidden}
+    .trilho i{display:block;height:100%;width:0;background:linear-gradient(90deg,#6d7656,#9aa578);transition:width .4s}
+    .numeros{display:flex;gap:11px}
+    .numeros b{display:block;font-size:18px;font-weight:600;font-variant-numeric:tabular-nums;color:#3d432f}
+    .numeros span,label{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:#80846f}
+    .erro b{color:#b3261e}
+    .linha{display:flex;gap:8px;align-items:flex-end}
+    label{display:flex;flex-direction:column;gap:2px}
+    input,select{font:12px inherit;padding:4px 6px;border:1px solid #cfd1c3;border-radius:6px;background:#fff;color:#2f332a}
+    input{width:80px} select{width:150px} select.largo{width:150px}
+    button{font:600 12px "Segoe UI",system-ui,sans-serif;padding:4px 10px;border-radius:6px;border:1px solid #cfd1c3;background:#fff;color:#3d432f;cursor:pointer}
+    button:hover{background:#f0f1e9}
+    button.principal{background:#5b6347;border-color:#5b6347;color:#fff}
+    button.principal:hover{background:#474e37}
+    button:disabled,input:disabled,select:disabled{opacity:.5;cursor:default}
+    body.recolhido .barra{padding:3px 14px;align-items:center}
+    body.recolhido .col .linha{margin:0}
+    body.recolhido .detalhe{display:none}`;
+
+  const HTML = `
+    <div class="barra">
+      <div class="col"><h1>Projudi - exportar peça REsp</h1><span class="selo" id="selo">Parado</span><div class="msg detalhe" id="msg"></div></div>
+      <div class="col detalhe"><div class="trilho"><i id="progresso"></i></div>
+        <div class="numeros">
+          <div><b id="total">–</b><span>no filtro</span></div><div><b id="salvos">0</b><span>salvos</span></div>
+          <div><b id="com">0</b><span>com decisão</span></div><div><b id="sobrestados">0</b><span>sobrestados</span></div>
+          <div class="erro"><b id="erros">0</b><span>erros</span></div></div></div>
+      <div class="col detalhe numeros" style="gap:4px">
+        <div><span>decorrido</span><b id="tempo">00:00:00</b></div>
+        <div><span>restante estimado</span><b id="resta">–</b></div><span id="termino"></span></div>
+      <div class="col detalhe">
+        <div class="linha"><label>Por vez<select id="simultaneos" style="width:52px"><option>1</option><option>2</option><option>3</option></select></label><label>Máximo (0 = todos)<input id="max" type="number" min="0" step="1"></label>
+          <label>O máximo conta<select id="conta"><option value="todos">todos os exportados</option><option value="com">só "Com decisão"</option></select></label></div>
+        <div class="linha"><label>Tipo de conclusão<select id="conclusao" class="largo"></select></label><label>Agrupador<select id="agrupador" class="largo"></select></label>
+          <label>Localizador<select id="localizador" class="largo"></select></label></div></div>
+      <div class="col"><div class="linha detalhe"><button class="principal" id="iniciar">Iniciar / continuar</button><button id="pausar">Pausar</button></div>
+        <div class="linha"><button class="detalhe" id="relatorio">Relatório</button><button class="detalhe" id="csv">CSV</button></div><div class="linha"><button class="detalhe" id="zerar">Zerar</button><button id="recolher">Recolher</button></div></div>
+    </div>`;
+
+  function montarPainel() {
+    const conjunto = document.body;
+    const quadro = document.createElement('frame');
+    quadro.id = 'resp-quadro';
+    quadro.name = 'respQuadro';
+    quadro.noResize = true;
+    const linhasOriginais = conjunto.getAttribute('rows') || '45,*';
+    conjunto.appendChild(quadro);
+    const janela = quadro.contentWindow;
+    const doc = quadro.contentDocument;
+    doc.head.innerHTML = `<meta charset="utf-8"><style>${CSS}</style>`;
+    doc.body.innerHTML = HTML;
+    const el = (id) => doc.getElementById(id);
+
+    const ajustarAltura = () => {
+      const { recolhido } = lerConfig();
+      doc.body.classList.toggle('recolhido', recolhido);
+      el('recolher').textContent = recolhido ? 'Expandir' : 'Recolher';
+      conjunto.setAttribute('rows', `${linhasOriginais},${recolhido ? 36 : 118}`);
+    };
+    const salvarConfig = () => GM_setValue(CONFIG, Object.assign(lerConfig(), {
+      simultaneos: Number(el('simultaneos').value) || 3,
+      max: Math.max(0, parseInt(el('max').value, 10) || 0),
+      conta: el('conta').value,
+      agrupador: el('agrupador').value,
+      localizador: el('localizador').value,
+      conclusao: el('conclusao').value
+    }));
+    const cfg = lerConfig();
+    el('max').value = cfg.max;
+    el('conta').value = cfg.conta;
+    el('simultaneos').value = cfg.simultaneos;
+    ['simultaneos', 'max', 'conta', 'agrupador', 'localizador', 'conclusao'].forEach((id) => el(id).addEventListener('change', salvarConfig));
+
+    el('iniciar').onclick = async () => {
+      try {
+        salvarConfig();
+        await marcarAba();
+        const e = ler();
+        if (limiteAtingido(e)) return void gravar({ msg: 'O máximo já foi atingido. Aumente o valor ou use Zerar.' });
+        for (const [n, r] of Object.entries(e.resultados)) if (r.situacao === 'erro' || /MD falhou/.test(r.observacao || '')) delete e.resultados[n];
+        GM_setValue(CHAVE, Object.assign(e, { fase: 'filtrar', atual: null, falhas: 0, marca: Date.now(), msg: 'Filtrando...', lote: {}, simultaneos: lerConfig().simultaneos }));
+        log.info('Iniciado pelo painel');
+      } catch (err) {
+        log.erro('Não consegui iniciar:', err);
+      }
+    };
+    el('pausar').onclick = () => { parar('Pausado.'); baixarCSV(); };
+    el('csv').onclick = baixarCSV;
+    el('relatorio').onclick = () => baixarRelatorio().catch((err) => log.erro('Falha no relatório:', err));
+    el('zerar').onclick = () => {
+      if (!janela.confirm('Apagar o registro do que já foi baixado e zerar os tempos?')) return;
+      GM_setValue(CHAVE, inicial());
+      log.aviso('Registro zerado');
+    };
+    el('recolher').onclick = () => {
+      GM_setValue(CONFIG, Object.assign(lerConfig(), { recolhido: !lerConfig().recolhido }));
+      ajustarAltura();
+    };
+    ajustarAltura();
+    return { doc, el };
+  }
+
+  function preencher(select, opcoes, escolhido) {
+    const assinatura = JSON.stringify(opcoes);
+    if (select.dataset.opcoes === assinatura) return;
+    select.dataset.opcoes = assinatura;
+    select.textContent = '';
+    for (const [valor, texto] of [['', 'como está na tela'], ...opcoes.map((o) => [o, o])]) {
+      const op = select.ownerDocument.createElement('option');
+      op.value = valor;
+      op.textContent = texto;
+      select.appendChild(op);
+    }
+    select.value = opcoes.includes(escolhido) ? escolhido : '';
+  }
+
+  const hms = (ms) => {
+    const t = Math.max(0, Math.round(ms / 1000));
+    return [t / 3600, (t / 60) % 60, t % 60].map((n) => String(Math.floor(n)).padStart(2, '0')).join(':');
+  };
+
+  function atualizarPainel(p, pagina) {
+    const e = ler();
+    const cfg = lerConfig();
+    const r = Object.values(e.resultados);
+    const conta = (s) => r.filter((x) => x.situacao === s).length;
+    const rodando = e.fase !== 'parado';
+    const noFiltro = r.filter((x) => x.filtro === e.filtro && x.situacao !== 'erro').length;
+    const comDecisao = salvosPara(e, 'com');
+
+    p.el('selo').textContent = rodando ? 'Executando' : 'Parado';
+    p.el('selo').classList.toggle('on', rodando);
+    const foraDaTela = Date.now() - pagina.quando > (rodando ? 30000 : 8000);
+    p.el('msg').textContent = foraDaTela ? 'Abra "Conclusões para Analisar" para continuar.' : e.msg;
+    p.el('total').textContent = e.total ?? '–';
+    p.el('salvos').textContent = conta('ok');
+    p.el('com').textContent = comDecisao;
+    p.el('sobrestados').textContent = conta('ignorado');
+    p.el('erros').textContent = conta('erro');
+    p.el('progresso').style.width = e.total ? `${Math.min(100, (100 * noFiltro) / e.total)}%` : '0';
+
+    p.el('tempo').textContent = hms(decorrido(e));
+    let faltam = e.total ? Math.max(0, e.total - noFiltro) : 0;
+    if (cfg.max > 0) {
+      const porExportar = Math.max(0, cfg.max - salvosPara(e, cfg.conta));
+      // proporção observada: quantos recursos é preciso abrir para cada exportação que conta
+      const uteis = salvosPara(e, cfg.conta);
+      faltam = Math.min(faltam, Math.ceil(porExportar * (uteis ? r.length / uteis : 1)));
+    }
+    const resta = e.medidos && faltam ? (decorrido(e) / e.medidos) * faltam : null;
+    p.el('resta').textContent = resta === null ? '–' : hms(resta);
+    p.el('termino').textContent = resta !== null && rodando
+      ? 'termina ' + new Date(Date.now() + resta).toLocaleString('pt-BR', { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+      : '';
+
+    if (pagina.conclusoes) preencher(p.el('conclusao'), pagina.conclusoes, cfg.conclusao);
+    if (pagina.agrupadores) preencher(p.el('agrupador'), pagina.agrupadores, cfg.agrupador);
+    if (pagina.localizadores) preencher(p.el('localizador'), pagina.localizadores, cfg.localizador);
+    ['simultaneos', 'max', 'conta', 'agrupador', 'localizador', 'conclusao', 'iniciar', 'zerar'].forEach((id) => { p.el(id).disabled = rodando; });
+    p.el('pausar').disabled = !rodando;
+  }
+
+  // ---------- moldura externa: só mostra o painel depois que a tela das conclusões aparece ----------
+  if (window === window.top) {
+    const pagina = { quando: 0 };
+    let p = null;
+    let ativaNoTopo = false;
+    window.addEventListener('message', (ev) => {
+      if (!/^https:\/\/[\w-]+\.tjpr\.jus\.br$/.test(ev.origin) && ev.origin !== location.origin) return;
+      const d = ev.data;
+      if (!d || d.origem !== 'resp') return;
+      pagina.quando = Date.now();
+      if (d.tela === 'lista') {
+        pagina.agrupadores = d.agrupadores;
+        pagina.localizadores = d.localizadores;
+        pagina.conclusoes = d.conclusoes;
+      }
+    });
+    setInterval(() => {
+      try {
+        abaAtiva().then((a) => { ativaNoTopo = a; });
+        const emExecucao = ativaNoTopo && ler().fase !== 'parado';
+        if ((!pagina.quando && !emExecucao) || !document.body || document.body.tagName !== 'FRAMESET') return;
+        if (!p || !document.getElementById('resp-quadro')) p = montarPainel();
+        atualizarPainel(p, pagina);
+        const e = ler();
+        if (ativaNoTopo && e.fase === 'filtrar' && Date.now() - (e.pedido || e.marca) > 8000) {
+          log.aviso('O filtro ainda não começou; reenviando o comando.');
+          gravar({ pedido: Date.now() });
+        }
+      } catch (err) {
+        log.erro('Falha no painel:', err);
+      }
+    }, 500);
+    return;
+  }
+
+  // ---------- trava da tela durante a execução (o painel fica em outro quadro e segue livre) ----------
+  // Só barra ações da pessoa (isTrusted); os cliques do próprio script continuam passando.
+  let travado = false;
+  const barrar = (ev) => {
+    if (!travado || !ev.isTrusted || ['F5', 'F12'].includes(ev.key)) return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  };
+  ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu',
+    'keydown', 'keypress', 'keyup', 'dragstart', 'drop'].forEach((t) => window.addEventListener(t, barrar, true));
+
+  let cobertoAte = 0;                          // um quadro acima já está coberto
+  window.addEventListener('message', (ev) => {
+    if (ev.source === window.parent && ev.data && ev.data.origem === 'resp-coberto') cobertoAte = Date.now() + 1500;
+  });
+
+  async function atualizarTrava() {
+    if (!document.body || document.body.tagName === 'FRAMESET') return;
+    // tela de login nunca é travada: se a sessão cair, é preciso conseguir entrar de novo
+    travado = (await abaAtiva()) && ler().fase !== 'parado' && !document.querySelector('input[type=password]');
+    let capa = document.getElementById('resp-trava');
+    const coberto = Date.now() < cobertoAte;
+    if (travado) {                              // avisa os quadros internos para não repetirem a capa
+      for (let i = 0; i < window.frames.length; i++) window.frames[i].postMessage({ origem: 'resp-coberto' }, '*');
+    }
+    if (!travado || coberto) {
+      if (capa) capa.remove();
+      return;
+    }
+    if (capa) return;
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    capa = document.createElement('div');
+    capa.id = 'resp-trava';
+    capa.style.cssText = 'position:fixed;inset:0;z-index:2147483647;cursor:not-allowed;background:rgba(45,45,45,.38);backdrop-filter:grayscale(1);' +
+      'display:flex;align-items:flex-end;justify-content:center;padding-bottom:12px';
+    if (window.innerHeight > 150) {
+      const aviso = document.createElement('div');
+      aviso.textContent = '🔒 Script em execução. Para usar o Projudi, clique em Pausar no painel abaixo.';
+      aviso.style.cssText = 'background:#3d432f;color:#fff;font:600 13px "Segoe UI",sans-serif;padding:8px 16px;' +
+        'border-radius:99px;box-shadow:0 2px 10px #0005';
+      capa.appendChild(aviso);
+    }
+    document.body.appendChild(capa);
+  }
+  const vigiarTrava = () => atualizarTrava().catch((err) => log.erro('Falha na trava da tela:', err));
+  if (window !== window.top) {
+    vigiarTrava();
+    setInterval(vigiarTrava, 300);
+  }
+
+  // ---------- quadro de conteúdo: executa os passos ----------
+  let ocupado = false;
+  let ultimoAviso = 0;
+  setInterval(async () => {
+    if (ocupado || !document.body) return;
+    ocupado = true;
+    try {
+      const lista = ehLista();
+      const recurso = !lista && !!botao('Voltar') && /Recurso\s+\d{7}-/.test(corpo());
+      if (!lista && !recurso) return;            // só age nessas telas
+      window.top.postMessage(Object.assign({ origem: 'resp', tela: lista ? 'lista' : 'recurso' },
+        lista ? { agrupadores: opcoesDe('Agrupador'), localizadores: opcoesDe('Localizador'), conclusoes: opcoesDe(ROTULO_CONCLUSAO) } : {}), '*');
+      if (!(await abaAtiva())) return;
+      const { fase } = ler();
+      if (fase === 'parado') {
+        loteDesta = false;
+        desmontarMesa();
+        return;
+      }
+      if (lista && dentroDeTrabalho()) return;   // lista aberta num quadro de trabalho não comanda nada
+      if (lista) passoLista();
+      else if (fase === 'filtrar') voltar();     // iniciado de dentro de um recurso
+      else if (fase === 'rodando') await passoRecurso();
+    } catch (err) {
+      log.erro('Falha no passo atual:', err);
+      if (Date.now() - ultimoAviso > 10000) {
+        ultimoAviso = Date.now();
+        gravar({ msg: 'Erro: ' + err.message });
+      }
+    } finally {
+      ocupado = false;
+    }
+  }, 400);
+})();
